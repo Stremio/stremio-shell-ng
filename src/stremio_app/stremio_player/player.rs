@@ -350,6 +350,7 @@ enum DisplayOutputMode {
 struct DisplayOutputState {
     mode: DisplayOutputMode,
     scale_percent: u32,
+    source_hdr: bool,
 }
 
 #[derive(Default)]
@@ -492,9 +493,11 @@ fn create_display_output_thread(
 }
 
 fn current_display_output_state(mpv: &Mpv, window_handle: HWND) -> DisplayOutputState {
+    let dec_params = current_video_dec_params(mpv);
     DisplayOutputState {
         mode: current_display_output_mode(window_handle),
-        scale_percent: current_video_filter_scale(mpv, window_handle),
+        scale_percent: current_video_filter_scale(dec_params.as_ref(), window_handle),
+        source_hdr: dec_params.as_ref().is_some_and(is_hdr_source),
     }
 }
 
@@ -507,8 +510,11 @@ fn current_display_output_mode(window_handle: HWND) -> DisplayOutputMode {
     }
 }
 
-fn current_video_filter_scale(mpv: &Mpv, window_handle: HWND) -> u32 {
-    let Some(video_height) = current_video_height(mpv) else {
+fn current_video_filter_scale(dec_params: Option<&serde_json::Value>, window_handle: HWND) -> u32 {
+    let Some(video_height) = dec_params
+        .and_then(|params| params.get("h"))
+        .and_then(serde_json::Value::as_f64)
+    else {
         return 100;
     };
     let Some(display_height) = current_monitor_height(window_handle) else {
@@ -521,10 +527,19 @@ fn current_video_filter_scale(mpv: &Mpv, window_handle: HWND) -> u32 {
     ((display_height / video_height).min(4.0) * 100.0).round() as u32
 }
 
-fn current_video_height(mpv: &Mpv) -> Option<f64> {
-    let video_params = mpv.get_property::<String>("video-params").ok()?;
-    let video_params = serde_json::from_str::<serde_json::Value>(&video_params).ok()?;
-    video_params.get("h").and_then(serde_json::Value::as_f64)
+// Decoder output, before the vf chain: `video-params` reflects d3d11vpp's own output
+// (upscaled size, HDR after nvidia-true-hdr), which would make the filter flip-flop.
+fn current_video_dec_params(mpv: &Mpv) -> Option<serde_json::Value> {
+    let params = mpv.get_property::<String>("video-dec-params").ok()?;
+    serde_json::from_str(&params).ok()
+}
+
+// RTX Video HDR is SDR->HDR; running it on HDR10/HLG/Dolby Vision sources breaks them.
+fn is_hdr_source(dec_params: &serde_json::Value) -> bool {
+    let field = |name| dec_params.get(name).and_then(serde_json::Value::as_str);
+    matches!(field("gamma"), Some("pq" | "hlg"))
+        || field("primaries") == Some("bt.2020")
+        || field("colormatrix") == Some("dolbyvision")
 }
 
 fn current_monitor_height(window_handle: HWND) -> Option<f64> {
@@ -548,7 +563,7 @@ fn apply_display_output_mode(mpv: &Mpv, state: DisplayOutputState, gpu_video_pro
     let vf = if gpu_video_processing {
         let scale = state.scale_percent as f64 / 100.0;
         let mut vf = format!("d3d11vpp=scaling-mode=nvidia:scale={scale:.2}");
-        if state.mode == DisplayOutputMode::Hdr {
+        if state.mode == DisplayOutputMode::Hdr && !state.source_hdr {
             vf.push_str(":format=x2bgr10:nvidia-true-hdr");
         }
         vf
@@ -929,7 +944,25 @@ fn create_message_thread(
 
 #[cfg(test)]
 mod tests {
-    use super::VideoReadyState;
+    use super::{is_hdr_source, VideoReadyState};
+
+    #[test]
+    fn hdr_source_detection() {
+        let params = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap();
+        assert!(!is_hdr_source(&params(
+            r#"{"gamma":"bt.1886","primaries":"bt.709"}"#
+        )));
+        assert!(is_hdr_source(&params(
+            r#"{"gamma":"pq","primaries":"bt.2020"}"#
+        )));
+        assert!(is_hdr_source(&params(
+            r#"{"gamma":"hlg","primaries":"bt.2020"}"#
+        )));
+        assert!(is_hdr_source(&params(
+            r#"{"colormatrix":"dolbyvision","gamma":"pq"}"#
+        )));
+        assert!(!is_hdr_source(&params("{}")));
+    }
 
     #[test]
     fn ready_follows_file_loaded_restart_once() {
