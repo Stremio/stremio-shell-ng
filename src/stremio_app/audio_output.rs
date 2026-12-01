@@ -32,7 +32,7 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
-    pub fn new(web_tx: flume::Sender<String>) -> Self {
+    pub fn new(web_tx: flume::Sender<String>, mpv_device: Arc<Mutex<Option<String>>>) -> Self {
         let current = Arc::new(Mutex::new(None));
         let output = Self { current, web_tx };
         let watcher = output.clone();
@@ -46,7 +46,13 @@ impl AudioOutput {
                 if enumerator.is_null() {
                     enumerator = create_enumerator();
                 }
-                let name = default_output_name(enumerator);
+                let mpv_device = mpv_device.lock().unwrap().clone();
+                let name = match mpv_device.as_deref() {
+                    None | Some("auto") => default_output_name(enumerator),
+                    Some(device) => device
+                        .strip_prefix("wasapi/")
+                        .and_then(|id| output_name(enumerator, id)),
+                };
                 let changed = {
                     let mut current = watcher.current.lock().unwrap();
                     let changed = *current != name;
@@ -92,12 +98,29 @@ fn default_output_name(enumerator: *mut IMMDeviceEnumerator) -> Option<String> {
     if enumerator.is_null() {
         return None;
     }
-    unsafe {
-        let mut device: *mut IMMDevice = ptr::null_mut();
-        if !SUCCEEDED((*enumerator).GetDefaultAudioEndpoint(eRender, eMultimedia, &mut device)) {
-            return None;
-        }
+    let mut device: *mut IMMDevice = ptr::null_mut();
+    if !SUCCEEDED(unsafe {
+        (*enumerator).GetDefaultAudioEndpoint(eRender, eMultimedia, &mut device)
+    }) {
+        return None;
+    }
+    friendly_name(device)
+}
 
+fn output_name(enumerator: *mut IMMDeviceEnumerator, id: &str) -> Option<String> {
+    if enumerator.is_null() {
+        return None;
+    }
+    let id: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut device: *mut IMMDevice = ptr::null_mut();
+    if !SUCCEEDED(unsafe { (*enumerator).GetDevice(id.as_ptr(), &mut device) }) {
+        return None;
+    }
+    friendly_name(device)
+}
+
+fn friendly_name(device: *mut IMMDevice) -> Option<String> {
+    unsafe {
         let mut store: *mut IPropertyStore = ptr::null_mut();
         let opened = SUCCEEDED((*device).OpenPropertyStore(STGM_READ, &mut store));
         (*device).Release();

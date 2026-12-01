@@ -366,7 +366,7 @@ impl MainWindow {
         let autoupdater_setup_mutex = self.autoupdater_setup_file.clone();
 
         let discord_rpc = DiscordRpc::new(web_tx.clone());
-        let audio_output = AudioOutput::new(web_tx.clone());
+        let audio_output = AudioOutput::new(web_tx.clone(), self.player.audio_device.clone());
         let requested_fullscreen = self.requested_fullscreen.clone();
         let requested_cache_directory = self.requested_cache_directory.clone();
         let cache_directory_sender = self.cache_directory_notice.sender();
