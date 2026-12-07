@@ -355,6 +355,7 @@ struct DisplayOutputState {
 #[derive(Default)]
 pub struct Player {
     pub channel: ipc::Channel,
+    pub audio_device: Arc<Mutex<Option<String>>>,
 }
 
 impl PartialUi for Player {
@@ -378,6 +379,7 @@ impl PartialUi for Player {
         let video_ready_state = Arc::new(Mutex::new(VideoReadyState::default()));
 
         let mpv = Arc::new(create_mpv(window_handle));
+        *data.audio_device.lock().unwrap() = mpv.get_property::<String>("audio-device").ok();
         let mpv_event_client = mpv
             .create_client(None)
             .expect("cannot create MPV event client");

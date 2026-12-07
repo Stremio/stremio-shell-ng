@@ -28,6 +28,15 @@ winapi = { version = "0.3.9", features = [
     "winuser",
     "wingdi",
     "namedpipeapi",
+    "combaseapi",
+    "coml2api",
+    "functiondiscoverykeys_devpkey",
+    "mmdeviceapi",
+    "objbase",
+    "propidl",
+    "propsys",
+    "winerror",
+    "wtypes",
 ] }
 webview2 = "0.1.4"
 webview2-sys = "0.1.1"
