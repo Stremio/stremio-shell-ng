@@ -243,6 +243,8 @@ impl MainWindow {
         self.tray.tray_show_hide.set_checked(!self.start_hidden);
         if self.no_splash {
             self.splash_screen.hide();
+        } else {
+            self.splash_screen.start();
         }
 
         let player_channel = self.player.channel.borrow();
@@ -918,7 +920,9 @@ impl MainWindow {
         }
     }
     fn on_hide_splash_notice(&self) {
-        self.splash_screen.hide();
+        // The app shows through the splash as it finishes, so it has to fill the window already.
+        self.webview.fit_to_window(self.window.handle.hwnd());
+        self.splash_screen.finish();
     }
     fn on_cache_directory_notice(&self) {
         let request = self.requested_cache_directory.lock().unwrap().clone();
