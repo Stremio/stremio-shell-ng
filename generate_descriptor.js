@@ -149,14 +149,25 @@ const s3Ls = (path) => s3Cmd(`ls --no-paginate ${path}`).catch(() => { });
 const s3Cp = (src, dest) => s3Cmd(`cp --acl public-read ${src} ${dest}`);
 
 // Downloads a file from S3 and returns a hash of it
-const s3Hash = (path) => {
+const s3Hash = (path, expectedSize) => {
     log("Downloading ", path)
     return new Promise((resolve, reject) => {
         const hash = createHash("sha256");
+        let bytes = 0;
         https
             .get(path, (res) => {
-                res.on("data", hash.update.bind(hash));
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    return reject(new Error(`HTTP ${res.statusCode} downloading ${path}`));
+                }
+                res.on("data", (chunk) => {
+                    bytes += chunk.length;
+                    hash.update(chunk);
+                });
                 res.on("end", () => {
+                    if (typeof expectedSize === "number" && bytes !== expectedSize) {
+                        return reject(new Error(`Size mismatch for ${path}: expected ${expectedSize}, got ${bytes}`));
+                    }
                     resolve(hash.digest("hex"));
                 });
             })
@@ -168,7 +179,7 @@ const s3Hash = (path) => {
 const parseS3Listing = (tag) => (line) => {
     const path = (
         line.match(
-            /^\s*(?<date>\d{4}(?:-\d{2}){2} \d\d(?::\d\d){2})\s+\d+\s+(?<name>.*)\s*$/
+            /^\s*(?<date>\d{4}(?:-\d{2}){2} \d\d(?::\d\d){2})\s+(?<size>\d+)\s+(?<name>.*)\s*$/
         ) || {}
     ).groups;
     if (!path) return;
@@ -183,6 +194,7 @@ const parseS3Listing = (tag) => (line) => {
         os,
         arch,
         tag,
+        size: Number(path.size),
         date: new Date(path.date),
     };
 };
@@ -204,7 +216,7 @@ const groupBy = (prop, groups, item) => {
 const calculateFileChecksums = async (files) =>
     Promise.all(
         files.map(async (file) => {
-            const checksum = await s3Hash(file.url);
+            const checksum = await s3Hash(file.url, file.size);
             log("The hash for", file.name, "is", checksum);
             return {
                 ...file,
@@ -220,24 +232,23 @@ const uploadDescriptor = async (descriptor, release, force, dry_run) => {
     const s3_dest_path = release
         ? S3_VERSIONS_PATH + desc_name
         : s3_rc_desc_path;
-    const rc_uploaded = await s3Ls(s3_dest_path).then((listing) => !!listing)
-    if (!force && rc_uploaded) {
-        log(`${descriptor.arch || 'noarch'} ${args.release ? "" : "RC "}escriptor for tag ${descriptor.tag} already exists. Skipping upload.`)
-        return
-    }
-    if (
-        release &&
-        !force &&
-        rc_uploaded
-    ) {
-        log(
-            "Descriptor for tag",
-            tag,
-            "already exists in the RC folder. Moving it to the releases folder"
-        );
-        if (!dry_run) await s3Cp(s3_rc_desc_path, s3_dest_path);
-        log("Done");
+    const dest_exists = await s3Ls(s3_dest_path).then((listing) => !!listing);
+    if (!force && dest_exists) {
+        log(`${descriptor.arch || 'noarch'} ${release ? "" : "RC "}descriptor for tag ${descriptor.tag} already exists. Skipping upload.`);
         return;
+    }
+    if (release && !force) {
+        const rc_exists = await s3Ls(s3_rc_desc_path).then((listing) => !!listing);
+        if (rc_exists) {
+            log(
+                "Descriptor for tag",
+                descriptor.tag,
+                "already exists in the RC folder. Copying it to the releases folder"
+            );
+            if (!dry_run) await s3Cp(s3_rc_desc_path, s3_dest_path);
+            log("Done");
+            return;
+        }
     }
 
     const descriptor_path = `${tmpdir()}/${desc_name}`;
@@ -310,10 +321,10 @@ const generateDescriptors = async (args) => {
                 date: f.date.toISOString(),
             })),
         };
-        uploadDescriptor(descriptor, args.release, args.force, args.dry_run);
-        if (descriptor.arch == 'x64') {
-            descriptor.arch = '';
-            uploadDescriptor(descriptor, args.release, args.force, args.dry_run);
+        await uploadDescriptor(descriptor, args.release, args.force, args.dry_run);
+        if (descriptor.arch === 'x64') {
+            const legacyDescriptor = { ...descriptor, arch: '' };
+            await uploadDescriptor(legacyDescriptor, args.release, args.force, args.dry_run);
         }
         return descriptor
     })));
