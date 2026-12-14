@@ -6,9 +6,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     io::Read,
-    os::windows::process::CommandExt,
-    path::{Path, PathBuf},
-    process::{self, Command},
+    path::Path,
     str,
     sync::{Arc, Mutex},
     thread, time,
@@ -16,12 +14,9 @@ use std::{
 use url::Url;
 use winapi::{
     shared::windef::RECT,
-    um::{
-        winbase::CREATE_BREAKAWAY_FROM_JOB,
-        winuser::{
-            GetDpiForWindow, GetWindowLongA, SetWindowPos, GWL_STYLE, SWP_NOACTIVATE, SWP_NOZORDER,
-            WM_DPICHANGED, WS_CAPTION, WS_EX_TOPMOST,
-        },
+    um::winuser::{
+        GetDpiForWindow, GetWindowLongA, SetWindowPos, GWL_STYLE, SWP_NOACTIVATE, SWP_NOZORDER,
+        WM_DPICHANGED, WS_CAPTION, WS_EX_TOPMOST,
     },
 };
 
@@ -82,7 +77,6 @@ pub struct MainWindow {
     pub autoupdater_endpoint: Option<Url>,
     pub force_update: bool,
     pub release_candidate: bool,
-    pub autoupdater_setup_file: Arc<Mutex<Option<PathBuf>>>,
     pub requested_fullscreen: Arc<Mutex<Option<bool>>>,
     pub requested_mini_player: Arc<Mutex<Option<bool>>>,
     pub mini_player_active: Cell<bool>,
@@ -292,9 +286,13 @@ impl MainWindow {
         let autoupdater_endpoint = self.autoupdater_endpoint.clone();
         let force_update = self.force_update;
         let release_candidate = self.release_candidate;
-        let autoupdater_setup_file = self.autoupdater_setup_file.clone();
+        let pending_update = Arc::new(Mutex::new(None));
+        let pending_update_web = pending_update.clone();
 
         thread::spawn(move || {
+            if let Err(error) = updater::cleanup_updates() {
+                eprintln!("Failed to clean up previous updates: {error}");
+            }
             loop {
                 if let Ok(msg) = updater_rx.recv() {
                     if msg == "check_for_update" {
@@ -304,10 +302,6 @@ impl MainWindow {
             }
 
             loop {
-                let current_version = env!("CARGO_PKG_VERSION")
-                    .parse()
-                    .expect("Should always be valid");
-
                 let updater_endpoint = if let Some(ref endpoint) = autoupdater_endpoint {
                     endpoint.clone()
                 } else {
@@ -321,16 +315,15 @@ impl MainWindow {
                     url
                 };
 
-                let updater =
-                    updater::Updater::new(current_version, &updater_endpoint, force_update);
-                match updater.autoupdate() {
-                    Ok(Some(update)) => {
+                match updater::autoupdate(&updater_endpoint, release_candidate, force_update) {
+                    Ok(update) => {
                         println!("New version ready to install v{}", update.version);
-                        let mut autoupdater_setup_file = autoupdater_setup_file.lock().unwrap();
-                        *autoupdater_setup_file = Some(update.file.clone());
+                        let previous = pending_update.lock().unwrap().replace(update);
+                        if let Some(previous) = previous {
+                            previous.cleanup();
+                        }
                         web_tx_upd.send(RPCResponse::update_available()).ok();
                     }
-                    Ok(None) => println!("No new updates found"),
                     Err(e) => eprintln!("Failed to fetch updates: {e}"),
                 }
 
@@ -369,7 +362,6 @@ impl MainWindow {
         let quit_sender = self.quit_notice.sender();
         let hide_splash_sender = self.hide_splash_notice.sender();
         let focus_sender = self.focus_notice.sender();
-        let autoupdater_setup_mutex = self.autoupdater_setup_file.clone();
 
         let discord_rpc = DiscordRpc::new(web_tx.clone());
         let requested_fullscreen = self.requested_fullscreen.clone();
@@ -554,37 +546,18 @@ impl MainWindow {
                         focus_sender.notice();
                     }
                     Some("autoupdater-notif-clicked") => {
-                        // We've shown the "Update Available" notification
-                        // and the user clicked on "Restart And Update"
-                        let autoupdater_setup_file =
-                            autoupdater_setup_mutex.lock().unwrap().clone();
-                        match autoupdater_setup_file {
-                            Some(file_path) => {
-                                println!("Running the setup at {file_path:?}");
-
-                                let command = Command::new(file_path)
-                                    .args([
-                                        "/SILENT",
-                                        "/NOCANCEL",
-                                        "/FORCECLOSEAPPLICATIONS",
-                                        "/MERGETASKS=runapp",
-                                    ])
-                                    .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
-                                    .stdin(process::Stdio::null())
-                                    .stdout(process::Stdio::null())
-                                    .stderr(process::Stdio::null())
-                                    .spawn();
-
-                                match command {
-                                    Ok(process) => {
-                                        println!("Updater started. (PID {:?})", process.id());
-                                        quit_sender.notice();
-                                    }
-                                    Err(err) => eprintln!("Updater couldn't be started: {err}"),
-                                };
-                            }
-                            _ => {
-                                println!("Cannot obtain the setup file path");
+                        let Some(update) = pending_update_web.lock().unwrap().take() else {
+                            continue;
+                        };
+                        match update.install() {
+                            Ok(()) => quit_sender.notice(),
+                            Err(error) => {
+                                eprintln!("Failed to install update: {error}");
+                                update.cleanup();
+                                nwg::error_message(
+                                    APP_NAME,
+                                    "Stremio couldn't verify or start the update.\n\nDownload the latest version from https://www.stremio.com/downloads",
+                                );
                             }
                         }
                     }
