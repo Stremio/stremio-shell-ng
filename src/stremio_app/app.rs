@@ -556,7 +556,7 @@ impl MainWindow {
                                 update.cleanup();
                                 nwg::error_message(
                                     APP_NAME,
-                                    "Stremio couldn't verify or start the update.\n\nDownload the latest version from https://www.stremio.com/downloads",
+                                    "Stremio couldn't install the update.\n\nDownload the latest version from https://www.stremio.com/downloads",
                                 );
                             }
                         }
