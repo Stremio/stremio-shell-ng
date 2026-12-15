@@ -160,6 +160,11 @@ const s3Hash = (path, expectedSize) => {
                     res.resume();
                     return reject(new Error(`HTTP ${res.statusCode} downloading ${path}`));
                 }
+                const contentLength = res.headers["content-length"];
+                if (typeof expectedSize === "number" && contentLength !== undefined && Number(contentLength) !== expectedSize) {
+                    res.resume();
+                    return reject(new Error(`Content-Length mismatch for ${path}: expected ${expectedSize}, got ${contentLength}`));
+                }
                 res.on("data", (chunk) => {
                     bytes += chunk.length;
                     hash.update(chunk);
@@ -321,11 +326,11 @@ const generateDescriptors = async (args) => {
                 date: f.date.toISOString(),
             })),
         };
-        await uploadDescriptor(descriptor, args.release, args.force, args.dry_run);
+        const uploads = [uploadDescriptor(descriptor, args.release, args.force, args.dry_run)];
         if (descriptor.arch === 'x64') {
-            const legacyDescriptor = { ...descriptor, arch: '' };
-            await uploadDescriptor(legacyDescriptor, args.release, args.force, args.dry_run);
+            uploads.push(uploadDescriptor({ ...descriptor, arch: '' }, args.release, args.force, args.dry_run));
         }
+        await Promise.all(uploads);
         return descriptor
     })));
 };
