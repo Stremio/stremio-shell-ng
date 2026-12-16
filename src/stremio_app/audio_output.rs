@@ -32,7 +32,7 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
-    pub fn new(web_tx: flume::Sender<String>, mpv_device: Arc<Mutex<Option<String>>>) -> Self {
+    pub fn new(web_tx: flume::Sender<String>, mpv_device: Option<String>) -> Self {
         let current = Arc::new(Mutex::new(None));
         let output = Self { current, web_tx };
         let watcher = output.clone();
@@ -46,13 +46,17 @@ impl AudioOutput {
                 if enumerator.is_null() {
                     enumerator = create_enumerator();
                 }
-                let mpv_device = mpv_device.lock().unwrap().clone();
                 let name = match mpv_device.as_deref() {
                     None | Some("auto") => default_output_name(enumerator),
-                    Some(device) => device
-                        .strip_prefix("wasapi/")
-                        .and_then(|id| output_name(enumerator, id)),
+                    Some(device) => match device.strip_prefix("wasapi/") {
+                        Some(id) => output_name(enumerator, id),
+                        None => Some(device.to_owned()),
+                    },
                 };
+                if name.is_none() && !enumerator.is_null() {
+                    unsafe { (*enumerator).Release() };
+                    enumerator = ptr::null_mut();
+                }
                 let changed = {
                     let mut current = watcher.current.lock().unwrap();
                     let changed = *current != name;
