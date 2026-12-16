@@ -42,8 +42,8 @@ use crate::stremio_app::{
     PipeServer,
 };
 
-use super::discord::DiscordRpc;
 use super::stremio_server::{ServerEvent, StremioServer};
+use super::{audio_output::AudioOutput, discord::DiscordRpc};
 
 const WEBUI_RETRY_DELAYS_SECS: [u64; 2] = [2, 5];
 const WEBUI_READY_TIMEOUT_SECS: u64 = 30;
@@ -372,6 +372,7 @@ impl MainWindow {
         let autoupdater_setup_mutex = self.autoupdater_setup_file.clone();
 
         let discord_rpc = DiscordRpc::new(web_tx.clone());
+        let audio_output = AudioOutput::new(web_tx.clone(), self.player.audio_device.clone());
         let requested_fullscreen = self.requested_fullscreen.clone();
         let requested_mini_player = self.requested_mini_player.clone();
         let requested_cache_directory = self.requested_cache_directory.clone();
@@ -588,6 +589,7 @@ impl MainWindow {
                             }
                         }
                     }
+                    Some("audio-output-get") => audio_output.send(),
                     Some("discord-connect") => {
                         if let Err(e) = discord_rpc.connect() {
                             eprintln!("Discord connect error: {}", e);
