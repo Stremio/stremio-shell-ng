@@ -5,4 +5,3 @@ foreach ($installer in (get-item .\StremioSetup*.exe)) {
         aws s3 cp --acl public-read "$installer" s3://stremio-artifacts/stremio-shell-ng/$tag/
     }
 }
-node ./generate_descriptor.js --tag=$tag
