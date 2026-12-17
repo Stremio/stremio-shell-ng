@@ -1,136 +1,134 @@
 use std::{
-    io::{Read, Write},
-    path::PathBuf,
+    fs,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{self, Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{anyhow, Context};
-use semver::{Version, VersionReq};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use anyhow::{ensure, Context, Result};
+use semver::Version;
+use stremio_updater::{
+    download_verified_installer, fetch_check_response, fetch_descriptor_bytes,
+    os_verify::windows::{open_locked_for_verify, verify_windows_pe_handle, RevocationMode},
+    rehash_open_file, verify_descriptor_bytes, TrustPolicy, VerifiedRelease, VerifyContext,
+};
 use url::Url;
+use winapi::um::winbase::CREATE_BREAKAWAY_FROM_JOB;
 
-#[derive(Debug, Clone)]
+use super::constants::APP_NAME;
+
 pub struct Update {
-    /// The new version that we update to
     pub version: Version,
-    pub file: PathBuf,
+    file: PathBuf,
+    staging_dir: PathBuf,
+    release: VerifiedRelease,
 }
 
-#[derive(Debug)]
-pub struct Updater {
-    pub current_version: Version,
-    pub next_version: VersionReq,
-    pub endpoint: Url,
-    pub force_update: bool,
-}
+impl Update {
+    pub fn install(&self) -> Result<()> {
+        let mut file = open_locked_for_verify(&self.file)?;
+        rehash_open_file(&mut file, self.release.size, &self.release.sha256)?;
+        verify_windows_pe_handle(&file, &self.file, RevocationMode::InstallCacheOnly)?;
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateResponse {
-    version_desc: Url,
-    version: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileItem {
-    // name: String,
-    pub url: Url,
-    pub checksum: String,
-    os: String,
-}
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Descriptor {
-    version: String,
-    files: Vec<FileItem>,
-}
-
-impl Updater {
-    pub fn new(current_version: Version, updater_endpoint: &Url, force_update: bool) -> Self {
-        Self {
-            next_version: VersionReq::parse(&format!(">{current_version}"))
-                .expect("Version is type-safe"),
-            current_version,
-            endpoint: updater_endpoint.clone(),
-            force_update,
+        for entry in fs::read_dir(&self.staging_dir)? {
+            let entry = entry?;
+            ensure!(
+                entry.path() == self.file && entry.file_type()?.is_file(),
+                "Unexpected entry in update directory"
+            );
         }
+        let installer = Command::new(&self.file)
+            .current_dir(&self.staging_dir)
+            .args([
+                "/SILENT",
+                "/NOCANCEL",
+                "/FORCECLOSEAPPLICATIONS",
+                "/MERGETASKS=runapp",
+            ])
+            .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        drop(file);
+        println!("Updater started. (PID {})", installer.id());
+        Ok(())
     }
 
-    /// Fetches the latest update from the update server.
-    pub fn autoupdate(&self) -> Result<Option<Update>, anyhow::Error> {
-        // Check for updates
-        println!("Fetching updates for v{}", self.current_version);
-        println!("Using updater endpoint {}", self.endpoint);
-        let update_response =
-            reqwest::blocking::get(self.endpoint.clone())?.json::<UpdateResponse>()?;
-        let update_descriptor =
-            reqwest::blocking::get(update_response.version_desc)?.json::<Descriptor>()?;
-
-        if update_response.version != update_descriptor.version {
-            return Err(anyhow!("Mismatched update versions"));
-        }
-        let installer = update_descriptor
-            .files
-            .iter()
-            .find(|file_item| file_item.os == std::env::consts::OS)
-            .context("No update for this OS")?;
-        let version = Version::parse(update_descriptor.version.as_str())?;
-        if !self.force_update && !self.next_version.matches(&version) {
-            return Err(anyhow!(
-                "No new releases found that match the requirement of `{}`",
-                self.next_version
-            ));
-        }
-        println!("Found update v{version}");
-
-        let file_name = std::path::Path::new(installer.url.path())
-            .file_name()
-            .context("Invalid file name")?
-            .to_str()
-            .context("The path is not valid UTF-8")?
-            .to_string();
-        let temp_dir = std::env::temp_dir();
-        let dest = temp_dir.join(file_name);
-
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        // Download the new setup file
-        let mut installer_response = reqwest::blocking::get(installer.url.clone())?;
-        let size = installer_response.content_length();
-        let mut downloaded: u64 = 0;
-        let mut sha256 = Sha256::new();
-
-        println!("Downloading {} to {}", installer.url, dest.display());
-
-        let mut chunk = [0u8; 8192];
-        let mut file = std::fs::File::create(&dest)?;
-        loop {
-            let chunk_size = installer_response.read(&mut chunk)?;
-            if chunk_size == 0 {
-                break;
-            }
-            sha256.update(&chunk[..chunk_size]);
-            file.write_all(&chunk[..chunk_size])?;
-            if let Some(size) = size {
-                downloaded += chunk_size as u64;
-                print!("\rProgress: {}%", downloaded * 100 / size);
-            } else {
-                print!(".");
-            }
-            std::io::stdout().flush().ok();
-        }
-        println!();
-        let actual_sha256 = format!("{:x}", sha256.finalize());
-        if actual_sha256 != installer.checksum {
-            std::fs::remove_file(dest)?;
-            return Err(anyhow::anyhow!("Checksum verification failed"));
-        }
-        println!("Checksum verified.");
-
-        let update = Some(Update {
-            version,
-            file: dest,
-        });
-        Ok(update)
+    pub fn cleanup(self) {
+        remove_staging_dir(&self.staging_dir);
     }
+}
+
+fn updates_dir() -> Result<PathBuf> {
+    let dir = dirs::data_local_dir()
+        .context("Local app data directory is unavailable")?
+        .join(APP_NAME)
+        .join("updates");
+    fs::create_dir_all(&dir)?;
+    ensure!(
+        fs::symlink_metadata(&dir)?.is_dir(),
+        "Invalid updates directory"
+    );
+    Ok(dir)
+}
+
+fn remove_staging_dir(dir: &Path) {
+    if let Err(error) = fs::remove_dir_all(dir) {
+        eprintln!("Failed to remove {}: {error}", dir.display());
+    }
+}
+
+pub fn cleanup_updates() -> Result<()> {
+    for entry in fs::read_dir(updates_dir()?)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_staging_dir(&entry.path());
+        }
+    }
+    Ok(())
+}
+
+pub fn autoupdate(endpoint: &Url, release_candidate: bool, force_update: bool) -> Result<Update> {
+    let policy = TrustPolicy::production();
+    let product = env!("CARGO_PKG_NAME");
+    let response = fetch_check_response(endpoint, product, &policy)?;
+    let descriptor = fetch_descriptor_bytes(&response.version_desc, &policy)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let context = VerifyContext {
+        product: product.into(),
+        channel: if release_candidate { "rc" } else { "stable" }.into(),
+        arch: env!("ARCH").into(),
+        current_version: env!("CARGO_PKG_VERSION").parse()?,
+        allow_same_version: force_update,
+        now_unix: now.as_secs() as i64,
+    };
+    let release = verify_descriptor_bytes(&descriptor, &context, &policy)?;
+    ensure!(
+        Version::parse(&response.version)? == release.version,
+        "Mismatched update versions"
+    );
+
+    let staging_dir = updates_dir()?.join(format!("{}-{}", process::id(), now.as_nanos()));
+    fs::create_dir(&staging_dir)?;
+    let file = download_and_verify(&release, &staging_dir, &policy)
+        .inspect_err(|_| remove_staging_dir(&staging_dir))?;
+    Ok(Update {
+        version: release.version.clone(),
+        file,
+        staging_dir,
+        release,
+    })
+}
+
+fn download_and_verify(
+    release: &VerifiedRelease,
+    staging_dir: &Path,
+    policy: &TrustPolicy,
+) -> Result<PathBuf> {
+    let dest = download_verified_installer(release, staging_dir, policy, |_, _| {})?;
+    let file = open_locked_for_verify(&dest)?;
+    verify_windows_pe_handle(&file, &dest, RevocationMode::BackgroundOnline)?;
+    Ok(dest)
 }
