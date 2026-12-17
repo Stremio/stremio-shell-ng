@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 // Responses
-const JSON_RESPONSES: [&str; 3] = ["track-list", "video-params", "metadata"];
+const JSON_RESPONSES: [&str; 4] = ["track-list", "video-params", "metadata", "chapter-list"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
 pub struct PlayerProprChange {
@@ -170,6 +170,7 @@ pub enum BoolProp {
     Pause,
     PausedForCache,
     Seeking,
+    Seekable,
     EofReached,
     Keepaspect,
     SubBold,
@@ -210,6 +211,7 @@ stringable!(FpProp);
 #[display(style = "kebab-case")]
 pub enum StrProp {
     AudioSpdif,
+    ChapterList,
     FfmpegVersion,
     ForceMediaTitle,
     Hwdec,
