@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -11,7 +11,12 @@ const MAX_TORRENT_SIZE: u64 = 16 * 1024 * 1024;
 // Resolve relative CLI paths before forwarding to an instance with a different cwd.
 pub fn normalize(input: String) -> String {
     let path = Path::new(&input);
-    if path.is_absolute() || Url::parse(&input).is_err() {
+    // A drive-relative path like C:movie.torrent also parses as a URL.
+    let has_drive_prefix = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    );
+    if path.is_absolute() || has_drive_prefix || Url::parse(&input).is_err() {
         if let Ok(path) = std::path::absolute(path) {
             if let Ok(url) = Url::from_file_path(path) {
                 return url.into();
@@ -78,6 +83,26 @@ mod tests {
         ] {
             assert_eq!(message(input), json!(["open-media", input]));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_drive_relative_torrent_path() {
+        let cwd = std::env::current_dir().unwrap();
+        let Some(Component::Prefix(prefix)) = cwd.components().next() else {
+            panic!("expected a drive or UNC prefix");
+        };
+        let drive = match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+            _ => return,
+        };
+        let file = "movie #1.torrent";
+        let input = format!("{}:{file}", char::from(drive));
+        let normalized = normalize(input);
+        assert_eq!(
+            Url::parse(&normalized).unwrap(),
+            Url::from_file_path(cwd.join(file)).unwrap()
+        );
     }
 
     #[test]
