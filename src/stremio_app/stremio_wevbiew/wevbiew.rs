@@ -132,117 +132,125 @@ impl PartialUi for WebView {
             .ok();
         let controller_clone = data.controller.clone();
         let endpoint = data.endpoint.clone();
-        let webview_flags = "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
-        let result = webview2::EnvironmentBuilder::new()
-            .with_additional_browser_arguments(webview_flags)
-            .build(move |env| {
-                env.expect("Cannot obtain webview environment")
-                    .create_controller(hwnd, move |controller| {
-                        let controller = controller.expect("Cannot obtain webview controller");
-                        if let Ok(controller2) = controller.get_controller2() {
-                            controller2
-                                .put_default_background_color(webview2_sys::Color {
-                                    r: 255,
-                                    g: 255,
-                                    b: 255,
-                                    a: 0,
-                                })
-                                .ok();
-                        } else {
-                            eprintln!("failed to get interface to controller2");
+        super::startup::create_controller(hwnd, move |controller| {
+            if let Ok(controller2) = controller.get_controller2() {
+                controller2
+                    .put_default_background_color(webview2_sys::Color {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 0,
+                    })
+                    .ok();
+            } else {
+                eprintln!("failed to get interface to controller2");
+            }
+            let webview = controller.get_webview()?;
+            let settings = webview.get_settings()?;
+            settings.put_is_status_bar_enabled(false).ok();
+            settings.put_are_dev_tools_enabled(true).ok();
+            settings.put_are_default_context_menus_enabled(true).ok();
+            // Web handles zoom shortcuts so they update the saved interface scale.
+            settings.put_is_zoom_control_enabled(false).ok();
+            settings.put_is_built_in_error_page_enabled(false).ok();
+            settings.put_are_host_objects_allowed(false).ok();
+            settings.put_are_default_script_dialogs_enabled(false).ok();
+            if let Some(settings3) = settings
+                .as_inner()
+                .get_interface::<dyn ICoreWebView2Settings3>()
+            {
+                check_hresult(unsafe { settings3.put_are_browser_accelerator_keys_enabled(0) })
+                    .ok();
+            }
+
+            // Handle window.open and href
+            webview.add_new_window_requested(move |_webview, event| {
+                if let Ok(uri) = event.get_uri() {
+                    if let Some(final_url) = safe_url(&uri) {
+                        if let Err(e) = open::that(final_url) {
+                            eprintln!("Failed to open URL: {e}");
                         }
-                    let webview = controller
-                            .get_webview()
-                            .expect("Cannot obtain webview from controller");
-                    let settings = webview.get_settings().unwrap();
-                    settings.put_is_status_bar_enabled(false).ok();
-                    settings.put_are_dev_tools_enabled(true).ok();
-                    settings.put_are_default_context_menus_enabled(true).ok();
-                    // Web handles zoom shortcuts so they update the saved interface scale.
-                    settings.put_is_zoom_control_enabled(false).ok();
-                    settings.put_is_built_in_error_page_enabled(false).ok();
-                    settings.put_are_host_objects_allowed(false).ok();
-                    settings.put_are_default_script_dialogs_enabled(false).ok();
-                    if let Some(settings3) = settings
-                        .as_inner()
-                        .get_interface::<dyn ICoreWebView2Settings3>()
-                    {
-                        check_hresult(unsafe {
-                            settings3.put_are_browser_accelerator_keys_enabled(0)
-                        })
-                        .ok();
                     }
+                }
 
-                    // Handle window.open and href
-                    webview.add_new_window_requested(move |_webview, event| {
-                        if let Ok(uri) = event.get_uri() {
-                            if let Some(final_url) = safe_url(&uri) {
-                                if let Err(e) = open::that(final_url) {
-                                    eprintln!("Failed to open URL: {e}");
-                                }
-                            }
+                Ok(())
+            })?;
+
+            let navigation_endpoint = endpoint.clone();
+            webview.add_navigation_starting(move |_webview, event| {
+                let uri = event.get_uri()?;
+                if !same_origin(&trusted_origin(&navigation_endpoint), &uri) {
+                    event.put_cancel(true)?;
+                    if let Some(final_url) = safe_url(&uri) {
+                        if let Err(e) = open::that(final_url) {
+                            eprintln!("Failed to open URL: {e}");
                         }
+                    }
+                }
+                Ok(())
+            })?;
 
-                        Ok(())
-                    })?;
+            let load_error_tx = tx_web.clone();
+            webview.add_navigation_completed(move |_webview, event| {
+                if !event.get_is_success()? {
+                    let status = event.get_web_error_status()?;
+                    if status != WebErrorStatus::OperationCanceled {
+                        load_error_tx
+                            .send(ipc::RPCResponse::response_message(Some(json!([
+                                "app-load-error",
+                                format!("{status:?}")
+                            ]))))
+                            .ok();
+                    }
+                }
+                Ok(())
+            })?;
 
-                    let navigation_endpoint = endpoint.clone();
-                    webview.add_navigation_starting(move |_webview, event| {
-                        let uri = event.get_uri()?;
-                        if !same_origin(&trusted_origin(&navigation_endpoint), &uri) {
-                            event.put_cancel(true)?;
-                            if let Some(final_url) = safe_url(&uri) {
-                                if let Err(e) = open::that(final_url) {
-                                    eprintln!("Failed to open URL: {e}");
-                                }
-                            }
-                        }
-                        Ok(())
-                    })?;
+            let navigation_tx = tx_web.clone();
+            let message_endpoint = endpoint.clone();
+            webview.add_web_message_received(move |_w, msg| {
+                let source = msg.get_source()?;
+                if !same_origin(&trusted_origin(&message_endpoint), &source) {
+                    eprintln!("Ignored web message from {source}");
+                    return Ok(());
+                }
+                let msg = msg.try_get_web_message_as_string()?;
+                tx_web.send(msg).ok();
+                Ok(())
+            })?;
+            webview.add_new_window_requested(move |_w, msg| {
+                if let Some(file) = msg
+                    .get_uri()
+                    .ok()
+                    .and_then(|str| decode(str.as_str()).ok().map(Cow::into_owned))
+                {
+                    tx_drag_drop
+                        .send(ipc::RPCResponse::response_message(Some(json!([
+                            "dragdrop",
+                            [file]
+                        ]))))
+                        .ok();
+                    msg.put_handled(true).ok();
+                }
+                Ok(())
+            })?;
+            webview.add_contains_full_screen_element_changed(move |wv| {
+                if let Ok(visibility) = wv.get_contains_full_screen_element() {
+                    tx_fs
+                        .send(ipc::RPCResponse::response_message(Some(
+                            json!(["win-set-visibility" , {"fullscreen": visibility}]),
+                        )))
+                        .ok();
+                }
+                Ok(())
+            })?;
 
-                    let load_error_tx = tx_web.clone();
-                    webview.add_navigation_completed(move |_webview, event| {
-                        if !event.get_is_success()? {
-                            let status = event.get_web_error_status()?;
-                            if status != WebErrorStatus::OperationCanceled {
-                                load_error_tx.send(ipc::RPCResponse::response_message(Some(json!(["app-load-error", format!("{status:?}")])))).ok();
-                            }
-                        }
-                        Ok(())
-                    })?;
-
-                    let navigation_tx = tx_web.clone();
-                    let message_endpoint = endpoint.clone();
-                        webview.add_web_message_received(move |_w, msg| {
-                            let source = msg.get_source()?;
-                            if !same_origin(&trusted_origin(&message_endpoint), &source) {
-                                eprintln!("Ignored web message from {source}");
-                                return Ok(());
-                            }
-                            let msg = msg.try_get_web_message_as_string()?;
-                            tx_web.send(msg).ok();
-                            Ok(())
-                        }).expect("Cannot add web message received");
-                        webview.add_new_window_requested(move |_w, msg| {
-                            if let Some(file) = msg.get_uri().ok().and_then(|str| {decode(str.as_str()).ok().map(Cow::into_owned)}) {
-                                tx_drag_drop.send(ipc::RPCResponse::response_message(Some(json!(["dragdrop" ,[file]])))).ok();
-                                msg.put_handled(true).ok();
-                            }
-                            Ok(())
-                        }).expect("Cannot add D&D handler");
-                        webview.add_contains_full_screen_element_changed(move |wv| {
-                            if let Ok(visibility) = wv.get_contains_full_screen_element() {
-                                tx_fs.send(ipc::RPCResponse::response_message(Some(json!(["win-set-visibility" , {"fullscreen": visibility}])))).ok();
-                            }
-                            Ok(())
-                        }).expect("Cannot add full screen element changed");
-
-                        webview.add_content_loading(move |wv, _| {
+            webview.add_content_loading(move |wv, _| {
                             wv.execute_script(format!(
                                     "window.stremio_server_ipc_key='{}'",
                                     std::env::var(SERVER_IPC_KEY).unwrap_or_default()
                             ).as_str(), |_| Ok(())
-                            ).expect("Cannot add SERVER_IPC_KEY to webview");
+                            )?;
 
                             wv.execute_script(r##"
                             window.addEventListener('contextmenu', event => {
@@ -267,71 +275,63 @@ impl PartialUi for WebView {
                                 }}catch(e){}
                             window.addEventListener("load", function() {if(initShellComm) try { initShellComm() } catch(e) {}}, false)
 
-                            "##, |_| Ok(())).expect("Cannot add script to webview");
+                            "##, |_| Ok(()))?;
                             Ok(())
-                        }).expect("Cannot add content loading");
+                        })?;
 
-                        WebView::resize_to_window_bounds(Some(&controller), Some(hwnd));
-                        controller.put_is_visible(true).ok();
-                        controller
-                            .move_focus(webview2::MoveFocusReason::Programmatic)
-                            .ok();
-                        let last_seek_repeat: RefCell<HashMap<u32, Instant>> =
-                            RefCell::new(HashMap::new());
-                        controller.add_accelerator_key_pressed(move |_, e| {
-                            let k = e.get_virtual_key()?;
-                            let ctrl_pressed =
-                                unsafe { (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0 };
-                            if k == VK_F7 as u32 || (k == VK_F && ctrl_pressed) {
-                                return e.put_handled(true);
-                            }
+            WebView::resize_to_window_bounds(Some(&controller), Some(hwnd));
+            controller.put_is_visible(true).ok();
+            controller
+                .move_focus(webview2::MoveFocusReason::Programmatic)
+                .ok();
+            let last_seek_repeat: RefCell<HashMap<u32, Instant>> = RefCell::new(HashMap::new());
+            controller.add_accelerator_key_pressed(move |_, e| {
+                let k = e.get_virtual_key()?;
+                let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0 };
+                if k == VK_F7 as u32 || (k == VK_F && ctrl_pressed) {
+                    return e.put_handled(true);
+                }
 
-                            if k != VK_LEFT as u32 && k != VK_RIGHT as u32 {
-                                return Ok(());
-                            }
+                if k != VK_LEFT as u32 && k != VK_RIGHT as u32 {
+                    return Ok(());
+                }
 
-                            let status = e.get_physical_key_status()?;
-                            if status.is_key_released != 0 {
-                                last_seek_repeat.borrow_mut().remove(&k);
-                                return Ok(());
-                            }
+                let status = e.get_physical_key_status()?;
+                if status.is_key_released != 0 {
+                    last_seek_repeat.borrow_mut().remove(&k);
+                    return Ok(());
+                }
 
-                            if status.was_key_down != 0 {
-                                let now = Instant::now();
-                                let mut repeats = last_seek_repeat.borrow_mut();
-                                if let Some(last) = repeats.get(&k) {
-                                    if now.duration_since(*last).as_millis()
-                                        < SEEK_KEY_REPEAT_INTERVAL_MS
-                                    {
-                                        return e.put_handled(true);
-                                    }
-                                }
-                                repeats.insert(k, now);
-                            }
-
-                            Ok(())
-                        })
-                        .unwrap();
-
-                        let navigation = endpoint.borrow().clone();
-                        controller_clone
-                            .set(controller)
-                            .expect("Cannot update the controller");
-                        if let Some(endpoint) = navigation {
-                            if WebView::navigate_webview(&webview, &endpoint).is_err() {
-                                navigation_tx.send(ipc::RPCResponse::response_message(Some(json!(["app-error", format!("Cannot load WEB UI at '{}'", &endpoint)])))).ok();
-                            }
+                if status.was_key_down != 0 {
+                    let now = Instant::now();
+                    let mut repeats = last_seek_repeat.borrow_mut();
+                    if let Some(last) = repeats.get(&k) {
+                        if now.duration_since(*last).as_millis() < SEEK_KEY_REPEAT_INTERVAL_MS {
+                            return e.put_handled(true);
                         }
-                        Ok(())
-                    })
-            });
-        if let Err(e) = result {
-            nwg::modal_fatal_message(
-                parent,
-                "Failed to Create WebView2 Environment",
-                &format!("{e}"),
-            );
-        }
+                    }
+                    repeats.insert(k, now);
+                }
+
+                Ok(())
+            })?;
+
+            let navigation = endpoint.borrow().clone();
+            controller_clone
+                .set(controller)
+                .map_err(|_| webview2::Error::new(winapi::shared::winerror::E_UNEXPECTED))?;
+            if let Some(endpoint) = navigation {
+                if WebView::navigate_webview(&webview, &endpoint).is_err() {
+                    navigation_tx
+                        .send(ipc::RPCResponse::response_message(Some(json!([
+                            "app-error",
+                            format!("Cannot load WEB UI at '{}'", &endpoint)
+                        ]))))
+                        .ok();
+                }
+            }
+            Ok(())
+        });
 
         let sender = data.notice.sender();
         let message = data.message_queue.clone();
