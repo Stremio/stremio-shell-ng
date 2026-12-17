@@ -1981,7 +1981,7 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
 name = "stremio-shell-ng"
-version = "5.0.30"
+version = "5.0.31"
 dependencies = [
  "anyhow",
  "base64 0.22.0",
