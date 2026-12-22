@@ -35,3 +35,7 @@ changing the user's selection.
 
 mpv handles fonts embedded in the media or subtitle file and installed system
 fonts. Subtitles with separate font URLs stay in the WebUI libass renderer.
+
+## License
+
+Copyright © 2021-2026 Smart Code OOD. Released under the GPL-3.0 license, see [LICENSE](/LICENSE.md).
