@@ -4,7 +4,10 @@ use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -19,8 +22,25 @@ pub enum ServerEvent {
     Failed(String),
 }
 
+struct StartGuard(Arc<AtomicBool>);
+
+impl StartGuard {
+    fn acquire(active: &Arc<AtomicBool>) -> Option<Self> {
+        active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(active.clone()))
+    }
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 enum Message {
-    Start,
+    Start(StartGuard),
     Stop,
     Ready(String),
     OutputClosed,
@@ -32,6 +52,7 @@ type Logs = Arc<Mutex<VecDeque<String>>>;
 pub struct ServerProcess {
     sender: Sender<Message>,
     events: Receiver<ServerEvent>,
+    active: Arc<AtomicBool>,
 }
 
 impl ServerProcess {
@@ -51,7 +72,7 @@ impl ServerProcess {
             };
             while let Ok(message) = receiver.recv() {
                 match message {
-                    Message::Start => {
+                    Message::Start(guard) => {
                         let logs = Arc::new(Mutex::new(VecDeque::new()));
                         let result = command().and_then(|mut command| {
                             run_server(
@@ -63,6 +84,8 @@ impl ServerProcess {
                                 &emit,
                             )
                         });
+                        // Release before emitting any terminal event so an immediate retry can acquire.
+                        drop(guard);
                         match result {
                             Ok(()) => break,
                             Err(error) => {
@@ -82,11 +105,19 @@ impl ServerProcess {
                 }
             }
         });
-        Self { sender, events }
+        Self {
+            sender,
+            events,
+            active: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub fn start(&self) {
-        self.sender.send(Message::Start).ok();
+        let Some(guard) = StartGuard::acquire(&self.active) else {
+            eprintln!("Stremio server is already starting or running.");
+            return;
+        };
+        self.sender.send(Message::Start(guard)).ok();
     }
 
     pub fn events(&self) -> impl Iterator<Item = ServerEvent> + '_ {
@@ -248,7 +279,11 @@ fn parse_endpoint(endpoint: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{net::TcpListener, path::PathBuf};
+    use std::{
+        net::TcpListener,
+        path::PathBuf,
+        sync::{atomic::AtomicUsize, Barrier},
+    };
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
     const HTTP_SERVER: &str = r#"
@@ -446,5 +481,107 @@ mod tests {
         let endpoint = ready(&process);
         assert!(failed(&process).contains("exited"));
         assert_port_released(&endpoint);
+    }
+
+    #[test]
+    fn start_guard_rejects_sequential_acquire() {
+        let active = Arc::new(AtomicBool::new(false));
+        let first = StartGuard::acquire(&active);
+        assert!(first.is_some());
+        assert!(StartGuard::acquire(&active).is_none());
+        drop(first);
+    }
+
+    #[test]
+    fn start_guard_allows_only_one_concurrent_acquire() {
+        const THREADS: usize = 8;
+        let active = Arc::new(AtomicBool::new(false));
+        let start_barrier = Arc::new(Barrier::new(THREADS));
+        let hold_barrier = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let active = active.clone();
+                let start_barrier = start_barrier.clone();
+                let hold_barrier = hold_barrier.clone();
+                let winners = winners.clone();
+                thread::spawn(move || {
+                    start_barrier.wait();
+                    let guard = StartGuard::acquire(&active);
+                    if guard.is_some() {
+                        winners.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // Keep the winning guard alive until every thread has attempted acquire.
+                    hold_barrier.wait();
+                    drop(guard);
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::SeqCst), 1);
+        assert!(!active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn start_guard_releases_on_drop_for_restart() {
+        let active = Arc::new(AtomicBool::new(false));
+        let first = StartGuard::acquire(&active);
+        assert!(first.is_some());
+        assert!(StartGuard::acquire(&active).is_none());
+        drop(first);
+        let second = StartGuard::acquire(&active);
+        assert!(second.is_some());
+        assert!(StartGuard::acquire(&active).is_none());
+    }
+
+    #[test]
+    fn concurrent_start_calls_run_once_and_allow_retry_after_failure() {
+        const THREADS: usize = 8;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = flume::bounded::<()>(1);
+        let command_attempts = attempts.clone();
+        let process = Arc::new(ServerProcess::new(
+            move || {
+                command_attempts.fetch_add(1, Ordering::SeqCst);
+                let _ = release_rx.recv_timeout(TEST_TIMEOUT);
+                Err("Simulated startup failure".to_string())
+            },
+            TEST_TIMEOUT,
+            || {},
+        ));
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let process = process.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    process.start();
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        release_tx.send(()).unwrap();
+        assert!(failed(&process).contains("Simulated startup failure"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            process.events.recv_timeout(Duration::from_millis(150)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+
+        // Guard was released before ServerEvent::Failed, so retry must succeed immediately.
+        process.start();
+        release_tx.send(()).unwrap();
+        assert!(failed(&process).contains("Simulated startup failure"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }
