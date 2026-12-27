@@ -36762,7 +36762,7 @@
 }, function(module) {
     module.exports = {
         name: "stremio-server",
-        version: "4.25.2",
+        version: "4.25.3",
         stremioRuntimeVersion: "4.0",
         description: "Stremio HTTP server",
         main: "init.js",
@@ -36816,7 +36816,7 @@
             "subtitles-grouping": "https://github.com/Stremio/node-subtitles-grouping#555836b9cfb60733c688bf819d1597ed39e3fa5e",
             thunky: "^1.0.2",
             tmp: "^0.0.31",
-            "torrent-stream": "git+ssh://git@github.com/Stremio/torrent-stream.git#1643bb3c6aaec922311386f265f6304d03791db1",
+            "torrent-stream": "git+ssh://git@github.com/Stremio/torrent-stream.git#63215c9db0f567d3adc509a3e4003074897ffc75",
             "tree-kill": "^1.2.2",
             "upnp-mediarenderer-client": "1.2.4",
             "vtt.js": "^0.13.0",
@@ -74039,7 +74039,7 @@
         }
     };
 }, function(module, exports) {
-    module.exports = [ "udp://tracker.opentrackr.org:1337/announce", "udp://open.stealth.si:80/announce", "udp://open.demonii.com:1337/announce", "udp://open.tracker.cl:1337/announce", "udp://exodus.desync.com:6969/announce", "udp://tracker.qu.ax:6969/announce", "udp://tracker.torrent.eu.org:451/announce", "udp://tracker.theoks.net:6969/announce", "udp://tracker-udp.gbitt.info:80/announce", "udp://tracker.corpscorp.online:80/announce", "udp://tracker2.dler.org:80/announce", "udp://explodie.org:6969/announce", "http://tracker.dler.com:6969/announce", "udp://retracker01-msk-virt.corbina.net:80/announce", "udp://tracker.t-rb.org:6969/announce", "https://tracker.aburaya.live:443/announce", "https://track3r.site:443/announce", "https://t1.hloli.org:443/announce", "udp://tracker.tryhackx.org:6969/announce", "udp://tracker.peerfect.org:6969/announce" ];
+    module.exports = [ "http://tracker.opentrackr.org:1337/announce", "udp://open.stealth.si:80/announce", "udp://tracker.torrent.eu.org:451/announce", "udp://open.demonii.com:1337/announce", "udp://open.tracker.cl:1337/announce", "udp://tracker.qu.ax:6969/announce", "udp://tracker.theoks.net:6969/announce", "udp://tracker-udp.gbitt.info:80/announce", "udp://tracker.startwork.cv:1337/announce", "udp://tracker2.dler.org:80/announce", "http://tracker.dler.com:6969/announce", "udp://explodie.org:6969/announce", "udp://tracker.t-rb.org:6969/announce", "https://tracker.aburaya.live:443/announce", "https://track3r.site:443/announce", "https://t1.hloli.org:443/announce", "udp://tracker.tryhackx.org:6969/announce", "udp://tracker.peerfect.org:6969/announce", "udp://tracker.opentrackr.com:6969/announce", "udp://tracker.ilibr.org:6969/announce" ];
 }, function(module, exports, __webpack_require__) {
     const profiles = __webpack_require__(219), userSettings = __webpack_require__(106), cache = __webpack_require__(428), fetch = __webpack_require__(34), saveSettings = settings => {
         userSettings.extend(settings), cache.setOptionValues(userSettings), userSettings.save((function() {}));
@@ -75438,7 +75438,13 @@
                 return [];
             }));
             if (!opts.circularBuffer) {
-                for (i = 0; i != torrent.files.length; i++) if (!fs.existsSync(path.join(opts.path, i + ""))) for (var file = torrent.files[i], startPiece = file.offset / verificationLen | 0, endPiece = (file.offset + file.length - 1) / verificationLen | 0, j = startPiece; j <= endPiece; j++) engine.verified.set(j, !1);
+                for (i = 0; i != torrent.files.length; i++) {
+                    var file = torrent.files[i], size = 0;
+                    try {
+                        size = fs.statSync(path.join(opts.path, i + "")).size;
+                    } catch (e) {}
+                    if (size < file.length) for (var startPiece = file.offset / verificationLen | 0, endPiece = (file.offset + file.length - 1) / verificationLen | 0, j = startPiece; j <= endPiece; j++) engine.verified.get(j) && size < Math.min(file.length, (j + 1) * verificationLen - file.offset) && engine.verified.set(j, !1);
+                }
                 for (i = 0; i != verificationsCount; i++) if (engine.verified.get(i)) {
                     var start = Math.floor(i * verificationLen / torrent.pieceLength), end = Math.floor((i + 1) * verificationLen / torrent.pieceLength);
                     for (j = start; j != end; j++) pieces[j] = null, engine.bitfield.set(j, !0), engine.emit("verify", j);
