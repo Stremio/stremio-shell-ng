@@ -59,6 +59,12 @@ url = { version = "2", features = ["serde"] }
 uuid = { version = "1.19", features = ["v4"]}
 dirs = "6"
 winreg = "0.52"
+windows = { version = "0.101", default-features = false, features = [
+    "std",
+    "Media",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+] }
 
 [build-dependencies]
 winres = "0.1"

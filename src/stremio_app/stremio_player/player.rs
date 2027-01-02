@@ -3,7 +3,10 @@ use crate::stremio_app::ipc;
 use crate::stremio_app::mpv_config;
 use crate::stremio_app::RPCResponse;
 use flume::{Receiver, Sender};
-use libmpv2::{events::Event, Format, Mpv, SetData};
+use libmpv2::{
+    events::{Event, PropertyData},
+    Format, Mpv, SetData,
+};
 use native_windows_gui::{self as nwg, PartialUi};
 use std::{
     collections::VecDeque,
@@ -356,6 +359,7 @@ struct DisplayOutputState {
 pub struct Player {
     pub channel: ipc::Channel,
     pub audio_device: Option<String>,
+    pub idle: Option<Receiver<bool>>,
 }
 
 impl PartialUi for Player {
@@ -375,6 +379,8 @@ impl PartialUi for Player {
         let (in_msg_sender, in_msg_receiver) = flume::unbounded();
         let (rpc_response_sender, rpc_response_receiver) = flume::unbounded();
         let (observe_property_sender, observe_property_receiver) = flume::unbounded();
+        let (idle_sender, idle_receiver) = flume::unbounded();
+        data.idle = Some(idle_receiver);
         data.channel = ipc::Channel::new(Some((in_msg_sender, rpc_response_receiver)));
         let video_ready_state = Arc::new(Mutex::new(VideoReadyState::default()));
 
@@ -387,6 +393,7 @@ impl PartialUi for Player {
             mpv_event_client,
             observe_property_receiver,
             rpc_response_sender.clone(),
+            idle_sender,
             Arc::clone(&video_ready_state),
         );
         let spdif_fallback_client = mpv
@@ -426,7 +433,6 @@ fn create_mpv(window_handle: HWND) -> Mpv {
         set_property!("wid", window_handle as i64);
         set_property!("title", "Stremio");
         set_property!("audio-client-name", "Stremio");
-        set_property!("media-controls", "yes");
         set_property!("audio-fallback-to-null", "yes");
         set_property!("terminal", "yes");
         #[cfg(debug_assertions)]
@@ -472,6 +478,7 @@ fn create_mpv(window_handle: HWND) -> Mpv {
         }
         set_property!("keep-open", "no");
         set_property!("loop-file", "no");
+        set_property!("media-controls", "no");
         Ok(())
     });
     mpv.expect("cannot build MPV")
@@ -692,6 +699,7 @@ fn create_event_thread(
     mpv_event_client: Mpv,
     observe_property_receiver: Receiver<ObserveProperty>,
     rpc_response_sender: Sender<String>,
+    idle_sender: Sender<bool>,
     video_ready_state: SharedVideoReadyState,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -701,6 +709,9 @@ fn create_event_thread(
         mpv_event_client
             .observe_property("audio-device-list", Format::String, 0)
             .expect("failed to observe MPV audio devices");
+        mpv_event_client
+            .observe_property("idle-active", Format::Flag, 0)
+            .expect("failed to observe MPV idle state");
 
         // -- Event handler loop --
 
@@ -734,6 +745,16 @@ fn create_event_thread(
                         eprintln!("failed to reload MPV audio output: '{error:#}'");
                     }
                 }
+                continue;
+            }
+
+            if let Event::PropertyChange {
+                name: "idle-active",
+                change: PropertyData::Flag(idle),
+                ..
+            } = event
+            {
+                idle_sender.send(idle).ok();
                 continue;
             }
 

@@ -1,5 +1,6 @@
 use native_windows_derive::NwgUi;
 use native_windows_gui as nwg;
+use once_cell::unsync::OnceCell;
 use rand::Rng;
 use serde_json;
 use std::{
@@ -26,6 +27,7 @@ use crate::stremio_app::{
         WEB_ENDPOINT, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH,
     },
     ipc::{CacheDirectoryRequest, RPCRequest, RPCResponse},
+    media_controls::{MediaControls, MediaEvent},
     mpv_config,
     splash::SplashImage,
     stremio_player::Player,
@@ -90,6 +92,7 @@ pub struct MainWindow {
     pub webui_ready: Cell<bool>,
     pub webui_retries: Cell<usize>,
     pub webui_generation: Cell<u64>,
+    pub media_controls: OnceCell<MediaControls>,
     #[nwg_resource]
     pub embed: nwg::EmbedResource,
     #[nwg_resource(source_embed: Some(&data.embed), source_embed_str: Some("MAINICON"))]
@@ -158,6 +161,9 @@ pub struct MainWindow {
     #[nwg_control]
     #[nwg_events(OnNotice: [Self::on_webui_notice])]
     pub webui_notice: nwg::Notice,
+    #[nwg_control]
+    #[nwg_events(OnNotice: [Self::on_media_controls_notice])]
+    pub media_controls_notice: nwg::Notice,
 }
 
 impl MainWindow {
@@ -355,6 +361,34 @@ impl MainWindow {
                 .map(|msg| web_tx_player.send(msg))
                 .for_each(drop);
         }); // thread
+
+        let (media_tx, media_rx) = flume::unbounded();
+        let media_controls_sender = self.media_controls_notice.sender();
+        if let Some(hwnd) = self.window.handle.hwnd() {
+            match MediaControls::new(
+                hwnd,
+                media_rx,
+                web_tx.clone(),
+                self.webview.media_controls_active.clone(),
+            ) {
+                Ok(media_controls) => {
+                    self.media_controls.set(media_controls).ok();
+                }
+                Err(error) => eprintln!("Cannot create the media controls: {error}"),
+            }
+        }
+        if let (Some(_), Some(player_idle)) = (self.media_controls.get(), self.player.idle.clone())
+        {
+            let media_tx = media_tx.clone();
+            thread::spawn(move || {
+                for idle in player_idle {
+                    if media_tx.send(MediaEvent::Idle(idle)).is_err() {
+                        break;
+                    }
+                    media_controls_sender.notice();
+                }
+            });
+        }
 
         let toggle_fullscreen_sender = self.toggle_fullscreen_notice.sender();
         let mini_player_sender = self.mini_player_notice.sender();
@@ -563,6 +597,19 @@ impl MainWindow {
                         }
                     }
                     Some("audio-output-get") => audio_output.send(),
+                    Some(method @ ("media.status" | "media.metadata")) => {
+                        let params = msg.get_params().cloned().unwrap_or_default();
+                        let event = if method == "media.status" {
+                            serde_json::from_value(params).map(MediaEvent::Status)
+                        } else {
+                            serde_json::from_value(params).map(MediaEvent::Metadata)
+                        };
+                        if let Ok(event) = event {
+                            if media_tx.send(event).is_ok() {
+                                media_controls_sender.notice();
+                            }
+                        }
+                    }
                     Some("discord-connect") => {
                         if let Err(e) = discord_rpc.connect() {
                             eprintln!("Discord connect error: {}", e);
@@ -890,6 +937,11 @@ impl MainWindow {
         let scale = self.requested_interface_scale.lock().unwrap().take();
         if let Some(scale) = scale {
             self.webview.set_interface_scale(scale);
+        }
+    }
+    fn on_media_controls_notice(&self) {
+        if let Some(media_controls) = self.media_controls.get() {
+            media_controls.process_events();
         }
     }
     fn on_hide_splash_notice(&self) {
