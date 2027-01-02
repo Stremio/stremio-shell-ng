@@ -377,11 +377,14 @@ impl MainWindow {
                 Err(error) => eprintln!("Cannot create the media controls: {error}"),
             }
         }
-        if let Some(player_idle) = self.player.idle.clone() {
+        if let (Some(_), Some(player_idle)) = (self.media_controls.get(), self.player.idle.clone())
+        {
             let media_tx = media_tx.clone();
             thread::spawn(move || {
                 for idle in player_idle {
-                    media_tx.send(MediaEvent::Idle(idle)).ok();
+                    if media_tx.send(MediaEvent::Idle(idle)).is_err() {
+                        break;
+                    }
                     media_controls_sender.notice();
                 }
             });
@@ -602,8 +605,9 @@ impl MainWindow {
                             serde_json::from_value(params).map(MediaEvent::Metadata)
                         };
                         if let Ok(event) = event {
-                            media_tx.send(event).ok();
-                            media_controls_sender.notice();
+                            if media_tx.send(event).is_ok() {
+                                media_controls_sender.notice();
+                            }
                         }
                     }
                     Some("discord-connect") => {
