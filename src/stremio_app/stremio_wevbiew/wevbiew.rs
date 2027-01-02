@@ -4,7 +4,7 @@ use native_windows_gui::{self as nwg, PartialUi};
 use once_cell::unsync::OnceCell;
 use serde_json::json;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::rc::Rc;
@@ -33,6 +33,7 @@ pub struct WebView {
     pub dev_tools: Rc<OnceCell<bool>>,
     pub controller: Rc<OnceCell<Controller>>,
     pub channel: ipc::Channel,
+    pub media_controls_active: Rc<Cell<bool>>,
     notice: nwg::Notice,
     compute: RefCell<Option<thread::JoinHandle<()>>>,
     message_queue: Arc<Mutex<VecDeque<String>>>,
@@ -346,6 +347,7 @@ impl PartialUi for WebView {
         // handler ids equal or smaller than 0xFFFF are reserved by NWG
         let handler_id = 0x10000;
         let controller_clone = data.controller.clone();
+        let media_controls_active = data.media_controls_active.clone();
         nwg::bind_raw_event_handler(&parent, handler_id, move |_hwnd, msg, _w, l| {
             if msg == WM_SETFOCUS {
                 controller_clone.get().and_then(|controller| {
@@ -353,7 +355,7 @@ impl PartialUi for WebView {
                         .move_focus(webview2::MoveFocusReason::Programmatic)
                         .ok()
                 });
-            } else if msg == WM_APPCOMMAND {
+            } else if msg == WM_APPCOMMAND && !media_controls_active.get() {
                 let cmd = ((l >> 16) & 0xFFF) as u32;
                 let action = match cmd {
                     APPCOMMAND_MEDIA_PLAY_PAUSE
