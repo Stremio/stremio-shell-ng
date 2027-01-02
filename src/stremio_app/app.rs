@@ -27,7 +27,7 @@ use crate::stremio_app::{
     },
     ipc::{CacheDirectoryRequest, RPCRequest, RPCResponse},
     mpv_config,
-    splash::SplashImage,
+    splash::SplashVideo,
     stremio_player::Player,
     stremio_wevbiew::WebView,
     systray::SystemTray,
@@ -123,7 +123,7 @@ pub struct MainWindow {
     )]
     pub tray: SystemTray,
     #[nwg_partial(parent: window)]
-    pub splash_screen: SplashImage,
+    pub splash_screen: SplashVideo,
     #[nwg_partial(parent: window)]
     #[nwg_events((notice, OnNotice): [Self::on_server_notice])]
     pub server: StremioServer,
@@ -237,6 +237,8 @@ impl MainWindow {
         self.tray.tray_show_hide.set_checked(!self.start_hidden);
         if self.no_splash {
             self.splash_screen.hide();
+        } else {
+            self.splash_screen.show();
         }
 
         let player_channel = self.player.channel.borrow();

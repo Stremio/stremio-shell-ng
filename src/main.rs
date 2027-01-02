@@ -26,7 +26,7 @@ struct Opt {
         help = "Start the app only in system tray and keep the window hidden"
     )]
     start_hidden: bool,
-    #[clap(long, help = "Do not show the splash image")]
+    #[clap(long, help = "Do not show the splash screen")]
     no_splash: bool,
     #[clap(
         long,
