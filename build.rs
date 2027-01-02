@@ -36,7 +36,6 @@ fn main() {
     res.set("LegalCopyright", &copyright);
     res.set("OriginalFilename", &exe_name);
     res.set_icon_with_id("images/stremio.ico", "MAINICON");
-    res.append_rc_content(r##"SPLASHIMAGE IMAGE "images/stremio.png""##);
     res.compile().unwrap();
 
     //extract libmpv-2
@@ -51,4 +50,8 @@ fn main() {
     let archive = fs::read(archive).unwrap();
     let target_dir = PathBuf::from(".");
     zip_extract::extract(Cursor::new(archive), &target_dir, true).ok();
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let exe_dir = out_dir.ancestors().nth(3).unwrap();
+    fs::copy("images/splash.mp4", exe_dir.join("splash.mp4")).unwrap();
 }
