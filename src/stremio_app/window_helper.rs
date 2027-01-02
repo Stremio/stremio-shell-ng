@@ -18,12 +18,9 @@ use crate::stremio_app::constants::{MINI_PLAYER_MIN_HEIGHT, MINI_PLAYER_MIN_WIDT
 const MINI_PLAYER_MARGIN: i32 = 24;
 const DWMWA_CAPTION_COLOR: DWORD = 35;
 const DWMWA_TEXT_COLOR: DWORD = 36;
-const STREMIO_CAPTION_COLOR: DWORD = colorref(0x15, 0x12, 0x2b);
-const WHITE_TEXT_COLOR: DWORD = colorref(0xff, 0xff, 0xff);
-
-const fn colorref(red: DWORD, green: DWORD, blue: DWORD) -> DWORD {
-    red | (green << 8) | (blue << 16)
-}
+// Let DWM choose matching caption and text colours for the Windows theme and
+// active/inactive state instead of forcing white text on every title bar.
+const DWMWA_COLOR_DEFAULT: DWORD = 0xffffffff;
 
 // https://doc.qt.io/qt-5/qt.html#WindowState-enum
 bitflags! {
@@ -109,14 +106,14 @@ impl WindowStyle {
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_CAPTION_COLOR,
-                &STREMIO_CAPTION_COLOR as *const _ as *const c_void,
-                mem::size_of_val(&STREMIO_CAPTION_COLOR) as DWORD,
+                &DWMWA_COLOR_DEFAULT as *const _ as *const c_void,
+                mem::size_of_val(&DWMWA_COLOR_DEFAULT) as DWORD,
             );
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_TEXT_COLOR,
-                &WHITE_TEXT_COLOR as *const _ as *const c_void,
-                mem::size_of_val(&WHITE_TEXT_COLOR) as DWORD,
+                &DWMWA_COLOR_DEFAULT as *const _ as *const c_void,
+                mem::size_of_val(&DWMWA_COLOR_DEFAULT) as DWORD,
             );
         }
     }
