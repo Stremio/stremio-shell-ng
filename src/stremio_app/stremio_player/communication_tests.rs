@@ -7,6 +7,25 @@ use libmpv2::{events::PropertyData, mpv_end_file_reason};
 use serde_test::{assert_tokens, Token};
 
 #[test]
+fn chapter_list_round_trips_as_structured_data() {
+    for property in ["chapter-list", "seekable"] {
+        let request = serde_json::json!(["mpv-observe-prop", property]);
+        let message: InMsg = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(message).unwrap(), request);
+    }
+
+    let chapters = serde_json::json!([{ "time": 24.5, "title": "Opening" }]);
+    let response = PlayerProprChange::from_name_value(
+        "chapter-list".to_string(),
+        PropertyData::Str(r#"[{"time":24.5,"title":"Opening"}]"#),
+    );
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        serde_json::json!({ "name": "chapter-list", "data": chapters })
+    );
+}
+
+#[test]
 fn video_ready_response() {
     assert_eq!(
         PlayerResponse::video_ready(7, true).to_value(),
