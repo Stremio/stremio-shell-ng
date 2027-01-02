@@ -16,7 +16,8 @@ use webview2::{check_hresult, Controller, WebErrorStatus};
 use webview2_sys::ICoreWebView2Settings3;
 use winapi::shared::windef::HWND;
 use winapi::um::winuser::{
-    GetClientRect, GetKeyState, VK_CONTROL, VK_F7, VK_LEFT, VK_RIGHT, WM_APPCOMMAND, WM_SETFOCUS,
+    GetActiveWindow, GetClientRect, GetKeyState, IsWindowVisible, VK_CONTROL, VK_F7, VK_LEFT,
+    VK_RIGHT, WM_APPCOMMAND, WM_SETFOCUS, WM_WINDOWPOSCHANGED,
 };
 
 const SEEK_KEY_REPEAT_INTERVAL_MS: u128 = 150;
@@ -96,6 +97,21 @@ impl WebView {
                     .get()
                     .and_then(|controller| controller.put_bounds(rect).ok());
             }
+        }
+    }
+
+    // Without this the web UI keeps rendering at full speed while the window is in the tray.
+    fn sync_visibility(controller: &Controller, hwnd: HWND) {
+        let visible = unsafe { IsWindowVisible(hwnd) != 0 };
+        if controller.get_is_visible().ok() == Some(visible) {
+            return;
+        }
+        controller.put_is_visible(visible).ok();
+        // The web UI can't take the focus while it's hidden, so it has to get it now.
+        if visible && unsafe { GetActiveWindow() } == hwnd {
+            controller
+                .move_focus(webview2::MoveFocusReason::Programmatic)
+                .ok();
         }
     }
 
@@ -272,7 +288,7 @@ impl PartialUi for WebView {
                         }).expect("Cannot add content loading");
 
                         WebView::resize_to_window_bounds(Some(&controller), Some(hwnd));
-                        controller.put_is_visible(true).ok();
+                        WebView::sync_visibility(&controller, hwnd);
                         controller
                             .move_focus(webview2::MoveFocusReason::Programmatic)
                             .ok();
@@ -346,8 +362,12 @@ impl PartialUi for WebView {
         // handler ids equal or smaller than 0xFFFF are reserved by NWG
         let handler_id = 0x10000;
         let controller_clone = data.controller.clone();
-        nwg::bind_raw_event_handler(&parent, handler_id, move |_hwnd, msg, _w, l| {
-            if msg == WM_SETFOCUS {
+        nwg::bind_raw_event_handler(&parent, handler_id, move |hwnd, msg, _w, l| {
+            if msg == WM_WINDOWPOSCHANGED {
+                if let Some(controller) = controller_clone.get() {
+                    WebView::sync_visibility(controller, hwnd);
+                }
+            } else if msg == WM_SETFOCUS {
                 controller_clone.get().and_then(|controller| {
                     controller
                         .move_focus(webview2::MoveFocusReason::Programmatic)
